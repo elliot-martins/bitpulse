@@ -192,3 +192,134 @@
     (ok true)
   )
 )
+
+;; Process Winning Position Payouts
+(define-public (claim-rewards (market-id uint))
+  (let (
+      (market-data (unwrap! (map-get? prediction-markets market-id) ERR_NOT_FOUND))
+      (user-position (unwrap!
+        (map-get? participant-positions {
+          market-id: market-id,
+          participant: tx-sender,
+        })
+        ERR_NOT_FOUND
+      ))
+    )
+    ;; Claim Eligibility Verification
+    (asserts! (get is-settled market-data) ERR_MARKET_INACTIVE)
+    (asserts! (not (get rewards-claimed user-position)) ERR_REWARDS_CLAIMED)
+
+    (let (
+        (winning-direction (if (> (get closing-price market-data) (get opening-price market-data))
+          "bullish"
+          "bearish"
+        ))
+        (total-pool (+ (get bullish-pool market-data) (get bearish-pool market-data)))
+        (winning-pool (if (is-eq winning-direction "bullish")
+          (get bullish-pool market-data)
+          (get bearish-pool market-data)
+        ))
+      )
+      ;; Winning Position Confirmation
+      (asserts! (is-eq (get direction user-position) winning-direction)
+        ERR_INVALID_DIRECTION
+      )
+
+      ;; Proportional Reward Calculation
+      (let (
+          (gross-reward (/ (* (get amount user-position) total-pool) winning-pool))
+          (protocol-fee (/ (* gross-reward (var-get protocol-fee-bps)) u10000))
+          (net-reward (- gross-reward protocol-fee))
+        )
+        ;; Payout Distribution
+        (try! (as-contract (stx-transfer? net-reward (as-contract tx-sender) tx-sender)))
+        (try! (as-contract (stx-transfer? protocol-fee (as-contract tx-sender) CONTRACT_OWNER)))
+
+        ;; Position Status Update
+        (map-set participant-positions {
+          market-id: market-id,
+          participant: tx-sender,
+        }
+          (merge user-position { rewards-claimed: true })
+        )
+        (ok net-reward)
+      )
+    )
+  )
+)
+
+;; PROTOCOL ADMINISTRATION & GOVERNANCE
+
+;; Modify Oracle Authority
+(define-public (update-oracle (new-oracle principal))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+    (asserts! (not (is-eq new-oracle (var-get oracle-principal)))
+      ERR_INVALID_INPUT
+    )
+    (ok (var-set oracle-principal new-oracle))
+  )
+)
+
+;; Adjust Minimum Position Requirements
+(define-public (update-min-stake (new-minimum uint))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+    (asserts! (> new-minimum u0) ERR_INVALID_INPUT)
+    (ok (var-set min-stake-amount new-minimum))
+  )
+)
+
+;; Configure Protocol Revenue Model
+(define-public (update-protocol-fee (new-fee-bps uint))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+    (asserts! (<= new-fee-bps u1000) ERR_INVALID_INPUT) ;; Maximum 10% fee cap
+    (ok (var-set protocol-fee-bps new-fee-bps))
+  )
+)
+
+;; Execute Treasury Management
+(define-public (withdraw-protocol-fees (amount uint))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+    (asserts! (<= amount (stx-get-balance (as-contract tx-sender)))
+      ERR_INSUFFICIENT_FUNDS
+    )
+    (try! (as-contract (stx-transfer? amount (as-contract tx-sender) CONTRACT_OWNER)))
+    (ok amount)
+  )
+)
+
+;; DATA QUERY & ANALYTICS INTERFACE
+
+;; Market Intelligence Retrieval
+(define-read-only (get-market-info (market-id uint))
+  (map-get? prediction-markets market-id)
+)
+
+;; Participant Portfolio Analysis
+(define-read-only (get-user-position
+    (market-id uint)
+    (user principal)
+  )
+  (map-get? participant-positions {
+    market-id: market-id,
+    participant: user,
+  })
+)
+
+;; Protocol Status Dashboard
+(define-read-only (get-protocol-config)
+  {
+    oracle: (var-get oracle-principal),
+    min-stake: (var-get min-stake-amount),
+    fee-bps: (var-get protocol-fee-bps),
+    next-market: (var-get next-market-id),
+  }
+)
+
+;; Treasury Balance Monitoring
+(define-read-only (get-contract-balance)
+  (stx-get-balance (as-contract tx-sender))
+)
